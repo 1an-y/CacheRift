@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-29
+
+### Added
+
+- Explicit single-hop capability aliases (`--capability-alias SRC=DST`, plus `[models.capability_aliases]` in `cacherift.toml` and `[tool.cacherift.models.capability_aliases]` in `pyproject.toml`) for `analyze`, `check`, and `repair`, allowing prefixed gateway model IDs (such as `codex/gpt-6.2-sol`) to map onto a registered capability profile without borrowing pricing rates or affecting `probe`. Invalid syntax or unregistered targets exit with code `2`; matched aliases record `resolved_model_alias` in JSON output and print the target in table output while keeping the original `identity.model`.
+- Read-only unpacking of Codex `$.input[*].type == "additional_tools"` items in `openai_responses` into a metadata unit and per-tool `DisplayRole.TOOLS` units (`$.input[i].tools[j]`) with `WIRE_RAW` byte spans. `cacherift repair` never rewrites `additional_tools` entries.
+- Top-level `$.thinking` configuration fingerprinting in `deepseek_chat` (`CacheConfigFingerprint` with `WIRE_RAW` span) so toggling reasoning mode is diagnosed as `CONFIG_CHANGED` rather than an unexplained cache drop; `openai_chat` is unchanged.
+- A sanitized real DeepSeek Harness SSE multi-turn capture (`tests/fixtures/captured/deepseek_chat_dsh_sse_multiturn.jsonl`), a `tests/fixtures/captured/manifest.toml` registry, and a core-only redaction and manifest gate (`tests/test_captured_fixtures_gate.py`). `scripts/verify_install.py` now loads captured fixtures from `manifest.toml`.
+
+### Changed
+
+- Promoted `deepseek_chat` (`deepseek-*`) in `default_capabilities.toml` from `usage_only` to `full` support with documented `min_cache_tokens = 64` and `ttl_seconds_hint = None`. `cacherift repair` handles top-level `$.tools` normalization on `deepseek_chat` while leaving `reasoning_content` untouched.
+
+### Fixed
+
+- `cacherift proxy` no longer marks an SSE turn `response_complete = False` (or prints an incomplete-stream warning) when the client closes the connection after a protocol terminal frame (`[DONE]`, `response.completed`, or `message_stop`) has arrived without error frames. Pre-terminal disconnects and Gemini EOF disconnects remain incomplete, and offline `cacherift analyze` continues to honor historical `response_complete = False` records without overwriting them.
+- `cacherift proxy` now falls back to top-level `event.id` on Chat Completions and DeepSeek SSE chunks when extracting `response_id`.
+
 ## [0.2.0] - 2026-11-27
 
 ### Added
@@ -48,6 +66,7 @@ The state of the initial commit. It was never tagged or published, and the versi
 - `cacherift analyze`, which diagnoses a JSONL capture. Its output holds JSON paths, lengths, hashes and byte spans; prompt text appears only with `--include-snippets`.
 - Full support for the OpenAI Responses and Anthropic Messages dialects, and usage-only support for OpenAI Chat Completions, DeepSeek and Gemini `generateContent`.
 
-[Unreleased]: https://github.com/1an-y/CacheRift/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/1an-y/CacheRift/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/1an-y/CacheRift/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/1an-y/CacheRift/compare/3017d19a5a25b04503af9a4e45cf3a7df6f64839...v0.2.0
 [0.1.0]: https://github.com/1an-y/CacheRift/commit/3017d19a5a25b04503af9a4e45cf3a7df6f64839
