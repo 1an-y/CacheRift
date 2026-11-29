@@ -18,22 +18,27 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import zipfile
 from collections.abc import Sequence
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TESTS = REPO_ROOT / "tests"
+CAPTURED_DIR = TESTS / "fixtures" / "captured"
 SUBCOMMANDS = ("analyze", "probe", "proxy", "check", "repair")
 # The two extras the network-facing commands need; the core install has neither.
 OPTIONAL_DEPENDENCIES = ("httpx", "uvicorn")
 # Test files that import those dependencies. Every other test file must pass without them.
 TESTS_NEEDING_OPTIONAL_DEPENDENCIES = ("test_probe.py", "test_proxy.py")
-CAPTURED_FIXTURES = (
-    TESTS / "fixtures" / "captured" / "openai_responses_turns.jsonl",
-    TESTS / "fixtures" / "captured" / "anthropic_messages_turns.jsonl",
-    TESTS / "fixtures" / "captured" / "openai_responses_relay_gpt61_hit.jsonl",
-)
+
+
+def _load_captured_fixtures() -> tuple[Path, ...]:
+    manifest = tomllib.loads((CAPTURED_DIR / "manifest.toml").read_text(encoding="utf-8"))
+    return tuple(CAPTURED_DIR / str(entry["file"]) for entry in manifest.get("fixtures", ()))
+
+
+CAPTURED_FIXTURES = _load_captured_fixtures()
 # The registries read these at run time, so a distribution that lacks them is broken.
 REQUIRED_PACKAGE_DATA = (
     "cacherift/capabilities/tables/default_capabilities.toml",

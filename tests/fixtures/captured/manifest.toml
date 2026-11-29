@@ -1,0 +1,39 @@
+# Metadata manifest for tests/fixtures/captured/.
+# New fixtures must be real sanitized captures (live_proxy or live_probe);
+# bootstrap_example is restricted exclusively to the two legacy v0.1 files.
+
+[[fixtures]]
+file = "openai_responses_turns.jsonl"
+provenance = "bootstrap_example"
+captured_date = "2026-11-26"
+dialect = "openai_responses"
+transport = "json"
+redaction_mode = "sanitized_example"
+redaction_note = "Legacy v0.1 bootstrap fixture; synthetic IDs (resp_001..003), no credentials or PII."
+
+[[fixtures]]
+file = "anthropic_messages_turns.jsonl"
+provenance = "bootstrap_example"
+captured_date = "2026-11-26"
+dialect = "anthropic_messages"
+transport = "json"
+redaction_mode = "sanitized_example"
+redaction_note = "Legacy v0.1 bootstrap fixture; synthetic IDs (msg_001..002), no credentials or PII."
+
+[[fixtures]]
+file = "openai_responses_relay_gpt61_hit.jsonl"
+provenance = "live_probe"
+captured_date = "2026-11-27"
+dialect = "openai_responses"
+transport = "json"
+redaction_mode = "unmodified_wire"
+redaction_note = "Live relay probe capture; authorization redacted to [REDACTED] and relay identifiers scrubbed."
+
+[[fixtures]]
+file = "deepseek_chat_dsh_sse_multiturn.jsonl"
+provenance = "live_proxy"
+captured_date = "2026-11-29"
+dialect = "deepseek_chat"
+transport = "sse"
+redaction_mode = "structural_placeholder"
+redaction_note = "正文与路径已做等结构占位脱敏；保留真实协议骨架、原键序（sort_keys=False）、usage 与 00003 早断反例现场"

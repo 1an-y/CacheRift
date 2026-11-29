@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any, Literal
 
@@ -761,3 +762,436 @@ def test_captured_third_party_relay_gpt61_hit_fixture() -> None:
     )
 
     assert main(["check", str(fixture)]) == 0
+
+
+def test_captured_deepseek_dsh_sse_multiturn_fixture() -> None:
+    """正文与路径已做等结构占位脱敏；验证真实 DeepSeek SSE 多轮协议骨架与 00003 早断反例基线。"""
+    fixture = FIXTURES_DIR / "captured" / "deepseek_chat_dsh_sse_multiturn.jsonl"
+    raw_text = fixture.read_text(encoding="utf-8")
+    lowered = raw_text.lower()
+    for forbidden in (
+        "/home/",
+        "/tmp/",
+        "sk-",
+        "@",
+        "x-deepseek-harness-",
+        "foxmail",
+        "magpie",
+        "surplus",
+    ):
+        assert forbidden not in lowered
+
+    raw_lines = [json.loads(line) for line in raw_text.splitlines() if line.strip()]
+    assert len(raw_lines) == 4
+    for entry in raw_lines:
+        assert "占位脱敏" in entry["redaction_note"]
+        assert entry["request_headers"]["authorization"] == "[REDACTED]"
+        assert "?" not in entry["identity"]["endpoint_path"]
+
+    assert list(json.loads(raw_lines[1]["raw_body_utf8"]).keys()) == [
+        "model",
+        "messages",
+        "stream",
+        "stream_options",
+        "thinking",
+        "reasoning_effort",
+        "tools",
+        "max_tokens",
+    ]
+
+    records = load_capture_records(fixture)
+    assert len(records) == 4
+    assert all(r.captured_body_bytes is not None for r in records)
+    assert all(r.identity.dialect == "deepseek_chat" for r in records)
+    assert all(r.identity.model == "deepseek-v4-flash" for r in records)
+    assert all(r.response_id is None for r in records)
+
+    d0, d1, d2, d3 = DiagnosisSession().diagnose_all(records)
+
+    assert d0.lineage.status is LineageStatus.NO_BASELINE
+    assert d0.usage.state is UsageState.COMPLETE
+    assert d0.usage.buckets is not None
+    assert d0.usage.buckets.total_input == 171
+    assert d0.usage.buckets.cache_read == 0
+
+    assert d1.lineage.status is LineageStatus.NO_BASELINE
+    assert d1.usage.state is UsageState.COMPLETE
+    assert d1.usage.buckets is not None
+    assert d1.usage.buckets.total_input == 8772
+    assert d1.usage.buckets.cache_read == 0
+
+    assert d2.lineage.status is LineageStatus.MATCHED
+    assert d2.lineage.match_basis == "history_continuation"
+    assert d2.lineage.parent_record_id == records[1].record_id
+    assert [c.json_path for c in d2.observed_changes] == ["$.messages[4]", "$.messages[5]"]
+    assert all(c.change_kind is ChangeKind.NORMAL_APPEND for c in d2.observed_changes)
+    assert all(
+        c.span is not None and c.span.space is OffsetSpace.WIRE_RAW for c in d2.observed_changes
+    )
+    assert records[2].response_complete is False
+    assert records[2].response_body is not None
+    assert records[2].response_body["events"][-1]["data"] == "[DONE]"
+    assert records[2].response_body["events"][-2]["usage"]["prompt_cache_hit_tokens"] == 8832
+    assert d2.usage.state is UsageState.MISSING
+
+    assert d3.lineage.status is LineageStatus.MATCHED
+    assert d3.lineage.match_basis == "history_continuation"
+    assert d3.lineage.parent_record_id == records[2].record_id
+    assert [c.json_path for c in d3.observed_changes] == ["$.messages[6]", "$.messages[7]"]
+    assert all(c.change_kind is ChangeKind.NORMAL_APPEND for c in d3.observed_changes)
+    assert all(
+        c.span is not None and c.span.space is OffsetSpace.WIRE_RAW for c in d3.observed_changes
+    )
+    assert d3.usage.state is UsageState.COMPLETE
+    assert d3.usage.buckets is not None
+    assert d3.usage.buckets.cache_read == 9600
+    assert d3.usage.buckets.uncached_input == 807
+    assert d3.usage.buckets.total_input == 10407
+
+    assert main(["check", str(fixture)]) == 0
+
+
+def test_d3_deepseek_thinking_config_fingerprint_with_wire_span() -> None:
+    def make_rec(
+        record_id: str,
+        *,
+        dialect: Literal["deepseek_chat", "openai_chat"] = "deepseek_chat",
+        provider: str = "deepseek",
+        model: str = "deepseek-v4-flash",
+        body_dict: dict[str, Any],
+        parent_id: str | None = None,
+    ) -> CaptureRecord:
+        raw = json.dumps(body_dict, separators=(",", ":"), sort_keys=False).encode("utf-8")
+        return CaptureRecord(
+            record_id=record_id,
+            timestamp=100.0,
+            identity=EndpointIdentity(dialect, provider, model, "/chat/completions"),
+            request_headers=freeze_json({}),
+            captured_body_bytes=raw,
+            parsed_body=freeze_json(body_dict),
+            client_session_id="ds-thinking",
+            parent_record_id=parent_id,
+        )
+
+    msgs1 = [{"role": "user", "content": "step 1"}]
+    msgs2 = [
+        {"role": "user", "content": "step 1"},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "step 2"},
+    ]
+    msgs3 = [
+        *msgs2,
+        {"role": "assistant", "content": "ok2"},
+        {"role": "user", "content": "step 3"},
+    ]
+    r1 = make_rec("ds-1", body_dict={"model": "deepseek-v4-flash", "messages": msgs1})
+    r2 = make_rec(
+        "ds-2",
+        body_dict={
+            "model": "deepseek-v4-flash",
+            "messages": msgs2,
+            "thinking": {"type": "enabled"},
+        },
+        parent_id="ds-1",
+    )
+    r3 = make_rec(
+        "ds-3",
+        body_dict={
+            "model": "deepseek-v4-flash",
+            "messages": msgs3,
+            "thinking": {"type": "disabled"},
+        },
+        parent_id="ds-2",
+    )
+    r4 = make_rec(
+        "ds-4",
+        body_dict={
+            "model": "deepseek-v4-flash",
+            "messages": [
+                *msgs3,
+                {"role": "assistant", "content": "ok3"},
+                {"role": "user", "content": "step 4"},
+            ],
+            "thinking": {"type": "disabled"},
+        },
+        parent_id="ds-3",
+    )
+
+    _, d2, d3, d4 = DiagnosisSession().diagnose_all([r1, r2, r3, r4])
+    d2_cfg = [c for c in d2.observed_changes if c.change_kind is ChangeKind.CONFIG_CHANGED]
+    assert [c.json_path for c in d2_cfg] == ["$.thinking"]
+    assert d2_cfg[0].span is not None and d2_cfg[0].span.space is OffsetSpace.WIRE_RAW
+
+    d3_cfg = [c for c in d3.observed_changes if c.change_kind is ChangeKind.CONFIG_CHANGED]
+    assert [c.json_path for c in d3_cfg] == ["$.thinking"]
+    assert d3_cfg[0].span is not None and d3_cfg[0].span.space is OffsetSpace.WIRE_RAW
+
+    assert not [c for c in d4.observed_changes if c.change_kind is ChangeKind.CONFIG_CHANGED]
+
+    # OpenAI Chat adapter stays unchanged and does not track DeepSeek's `thinking` field.
+    o1 = make_rec(
+        "o1",
+        dialect="openai_chat",
+        provider="openai",
+        model="gpt-4o",
+        body_dict={"model": "gpt-4o", "messages": msgs1},
+    )
+    o2 = make_rec(
+        "o2",
+        dialect="openai_chat",
+        provider="openai",
+        model="gpt-4o",
+        body_dict={"model": "gpt-4o", "messages": msgs2, "thinking": {"type": "enabled"}},
+        parent_id="o1",
+    )
+    _, od2 = DiagnosisSession().diagnose_all([o1, o2])
+    assert not [c for c in od2.observed_changes if c.change_kind is ChangeKind.CONFIG_CHANGED]
+
+
+def test_d4_deepseek_full_capability_and_min_cache_tokens() -> None:
+    cap = CapabilityRegistry.load_default().lookup("deepseek_chat", "deepseek", "deepseek-v4-flash")
+    assert cap.support_level == "full"
+    assert cap.min_cache_tokens == 64
+    assert cap.ttl_seconds_hint is None
+    assert cap.unit_order == ("tools", "messages")
+
+    body = {"model": "deepseek-v4-flash", "messages": [{"role": "user", "content": "hi"}]}
+    zero_usage = {
+        "prompt_tokens": 40,
+        "completion_tokens": 5,
+        "prompt_cache_hit_tokens": 0,
+        "prompt_cache_miss_tokens": 40,
+    }
+    r1 = CaptureRecord(
+        record_id="ds-low-1",
+        timestamp=100.0,
+        identity=EndpointIdentity(
+            "deepseek_chat", "deepseek", "deepseek-v4-flash", "/chat/completions"
+        ),
+        request_headers=freeze_json({}),
+        captured_body_bytes=None,
+        parsed_body=freeze_json(body),
+        response_body=freeze_json({"usage": zero_usage}),
+        client_session_id="ds-low",
+    )
+    r2 = CaptureRecord(
+        record_id="ds-low-2",
+        timestamp=3700.0,
+        identity=r1.identity,
+        request_headers=freeze_json({}),
+        captured_body_bytes=None,
+        parsed_body=freeze_json(body),
+        response_body=freeze_json({"usage": zero_usage}),
+        client_session_id="ds-low",
+        parent_record_id="ds-low-1",
+    )
+    _, d2 = DiagnosisSession().diagnose_all([r1, r2])
+    codes = {c.code for c in d2.candidate_causes}
+    assert "possible_below_min_cache_tokens" in codes
+    assert "possible_ttl_expiry" not in codes
+
+    # Verify real archived DeepSeek fixture picks up full capability without TTL false positive.
+    fixture = FIXTURES_DIR / "captured" / "deepseek_chat_dsh_sse_multiturn.jsonl"
+    real_diags = DiagnosisSession().diagnose_all(load_capture_records(fixture))
+    assert real_diags[3].capability.support_level == "full"
+    assert real_diags[3].capability.min_cache_tokens == 64
+    assert "possible_ttl_expiry" not in {c.code for c in real_diags[3].candidate_causes}
+
+
+def test_d5_codex_additional_tools_unpacked_for_diagnosis() -> None:
+    tool_a = {
+        "type": "function",
+        "name": "exec_cmd",
+        "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}},
+    }
+    tool_b = {
+        "type": "function",
+        "name": "read_doc",
+        "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
+    }
+    tool_c = {
+        "type": "function",
+        "name": "grep_tree",
+        "parameters": {"type": "object", "properties": {"q": {"type": "string"}}},
+    }
+    tool_a_jitter = {
+        "parameters": tool_a["parameters"],
+        "name": "exec_cmd",
+        "type": "function",
+    }
+
+    def make_rec(
+        record_id: str,
+        *,
+        tools: list[dict[str, Any]],
+        meta_id: str = "at_1",
+        parent_id: str | None = None,
+        extra_turn: bool = False,
+    ) -> CaptureRecord:
+        inp: list[dict[str, Any]] = [
+            {"type": "additional_tools", "id": meta_id, "role": "developer", "tools": tools},
+            {"type": "message", "role": "developer", "content": "Follow repo rules."},
+            {"type": "message", "role": "user", "content": "q1"},
+        ]
+        if extra_turn:
+            inp.extend(
+                [
+                    {"type": "message", "role": "assistant", "content": "a1"},
+                    {"type": "message", "role": "user", "content": "q2"},
+                ]
+            )
+        body_dict = {"model": "gpt-6.2-sol", "input": inp}
+        raw = json.dumps(body_dict, separators=(",", ":"), sort_keys=False).encode("utf-8")
+        return CaptureRecord(
+            record_id=record_id,
+            timestamp=100.0,
+            identity=EndpointIdentity("openai_responses", "openai", "gpt-6.2-sol", "/v1/responses"),
+            request_headers=freeze_json({}),
+            captured_body_bytes=raw,
+            parsed_body=freeze_json(body_dict),
+            client_session_id="codex-at",
+            parent_record_id=parent_id,
+        )
+
+    adapter = get_dialect_adapter("openai_responses")
+    cap = CapabilityRegistry.load_default().lookup("openai_responses", "openai", "gpt-6.2-sol")
+
+    base = make_rec("at-base", tools=[tool_a, tool_b])
+    units, _ = adapter.extract_ordered_units(base, cap)
+    tool_units = [u for u in units if u.display_role is DisplayRole.TOOLS]
+    assert [u.json_path for u in tool_units] == [
+        "$.input[0]",
+        "$.input[0].tools[0]",
+        "$.input[0].tools[1]",
+    ]
+    assert [u.unit_id for u in tool_units[1:]] == ["tool:exec_cmd", "tool:read_doc"]
+
+    # Subcase 1: reordered tools in $.input[0].tools
+    reordered = make_rec("at-reord", tools=[tool_b, tool_a], parent_id="at-base", extra_turn=True)
+    _, d_reord = DiagnosisSession().diagnose_all([base, reordered])
+    reord_changes = [
+        c for c in d_reord.observed_changes if c.change_kind is ChangeKind.REORDERED_EXISTING
+    ]
+    assert [c.json_path for c in reord_changes] == ["$.input[0].tools[0]", "$.input[0].tools[1]"]
+    assert all(c.span is not None and c.span.space is OffsetSpace.WIRE_RAW for c in reord_changes)
+
+    # Subcase 2: key-order jitter inside tool_a
+    jittered = make_rec(
+        "at-jitter", tools=[tool_a_jitter, tool_b], parent_id="at-base", extra_turn=True
+    )
+    _, d_jitter = DiagnosisSession().diagnose_all([base, jittered])
+    jitter_changes = [
+        c for c in d_jitter.observed_changes if c.change_kind is ChangeKind.REORDERED_EXISTING
+    ]
+    assert [c.json_path for c in jitter_changes] == ["$.input[0].tools[0]"]
+    assert (
+        jitter_changes[0].span is not None
+        and jitter_changes[0].span.space is OffsetSpace.WIRE_RAW
+    )
+
+    # Subcase 3: append tool_c before downstream messages -> INSERTED_BEFORE_TAIL
+    appended = make_rec(
+        "at-append", tools=[tool_a, tool_b, tool_c], parent_id="at-base", extra_turn=True
+    )
+    _, d_append = DiagnosisSession().diagnose_all([base, appended])
+    ins_changes = [
+        c for c in d_append.observed_changes if c.change_kind is ChangeKind.INSERTED_BEFORE_TAIL
+    ]
+    assert [c.json_path for c in ins_changes] == ["$.input[0].tools[2]"]
+    assert ins_changes[0].span is not None and ins_changes[0].span.space is OffsetSpace.WIRE_RAW
+
+    # Subcase 4: mutate wrapper metadata $.input[0].id -> MUTATED_EXISTING at $.input[0]
+    meta_mut = make_rec(
+        "at-meta",
+        tools=[tool_a, tool_b],
+        meta_id="at_changed",
+        parent_id="at-base",
+        extra_turn=True,
+    )
+    _, d_meta = DiagnosisSession().diagnose_all([base, meta_mut])
+    mut_changes = [
+        c for c in d_meta.observed_changes if c.change_kind is ChangeKind.MUTATED_EXISTING
+    ]
+    assert [c.json_path for c in mut_changes] == ["$.input[0]"]
+
+    # Subcase 5: empty tools list falls back to single DisplayRole.TOOLS unit at $.input[0]
+    empty_rec = make_rec("at-empty", tools=[])
+    empty_units, _ = adapter.extract_ordered_units(empty_rec, cap)
+    empty_tools = [u for u in empty_units if u.display_role is DisplayRole.TOOLS]
+    assert len(empty_tools) == 1
+    assert empty_tools[0].json_path == "$.input[0]"
+
+
+def test_d6_gateway_prefixed_model_default_unknown_and_explicit_single_hop_alias() -> None:
+    from cacherift.capabilities.aliases import AliasConfigError
+    from cacherift.cli import analyze_records
+
+    body = {
+        "model": "codex/gpt-6.2-sol",
+        "instructions": "Be concise and deterministic.",
+        "input": [{"role": "user", "content": "hi"}],
+    }
+    rec = CaptureRecord(
+        record_id="gw-1",
+        timestamp=100.0,
+        identity=EndpointIdentity(
+            "openai_responses",
+            "openai",
+            "codex/gpt-6.2-sol",
+            "/v1/responses",
+            pricing_table_id="default-2026-11",
+        ),
+        request_headers=freeze_json({}),
+        captured_body_bytes=None,
+        parsed_body=freeze_json(body),
+        response_body=freeze_json(
+            {
+                "id": "resp_gw_1",
+                "usage": {
+                    "input_tokens": 1200,
+                    "input_tokens_details": {"cached_tokens": 0},
+                    "output_tokens": 20,
+                },
+            }
+        ),
+    )
+
+    (default_diag,) = analyze_records([rec])
+    assert default_diag.capability.support_level == "unknown"
+    assert default_diag.capability.resolved_model_alias is None
+    assert default_diag.cost_estimate is None
+    assert "non_cacheable_top_level_instructions" not in {
+        c.code for c in default_diag.candidate_causes
+    }
+
+    (aliased_diag,) = analyze_records(
+        [rec], capability_aliases={"codex/gpt-6.2-sol": "gpt-6.2-sol"}
+    )
+    assert aliased_diag.capability.support_level == "full"
+    assert aliased_diag.capability.unit_order == ("tools", "input", "instructions")
+    assert aliased_diag.capability.resolved_model_alias == "gpt-6.2-sol"
+    assert aliased_diag.identity.model == "codex/gpt-6.2-sol"
+    assert aliased_diag.cost_estimate is None
+    assert "non_cacheable_top_level_instructions" in {
+        c.code for c in aliased_diag.candidate_causes
+    }
+
+    # Single-hop check: codex/x -> gpt-6.1-sol must NOT chain further to gpt-6.2-sol.
+    rec_x = CaptureRecord(
+        record_id="gw-x",
+        timestamp=100.0,
+        identity=EndpointIdentity("openai_responses", "openai", "codex/x", "/v1/responses"),
+        request_headers=freeze_json({}),
+        captured_body_bytes=None,
+        parsed_body=freeze_json({**body, "model": "codex/x"}),
+    )
+    (single_hop_diag,) = analyze_records(
+        [rec_x],
+        capability_aliases={"codex/x": "gpt-6.1-sol", "gpt-6.1-sol": "gpt-6.2-sol"},
+    )
+    assert single_hop_diag.capability.resolved_model_alias == "gpt-6.1-sol"
+    assert single_hop_diag.capability.unit_order == ("tools", "instructions", "input")
+
+    # Wrong-dialect/provider DST must raise AliasConfigError instead of falling back to unknown.
+    with pytest.raises(AliasConfigError):
+        analyze_records([rec], capability_aliases={"codex/gpt-6.2-sol": "claude-sonnet-4-6"})

@@ -12,6 +12,12 @@ from rich.console import Console
 from rich.table import Table
 
 from cacherift import __version__
+from cacherift.capabilities.aliases import (
+    AliasConfigError,
+    add_capability_alias_argument,
+    resolve_capability_aliases,
+)
+from cacherift.capabilities.registry import CapabilityRegistry
 from cacherift.cli import EXIT_CONFIG, EXIT_OK, analyze_records, emit_json
 from cacherift.io.capture import dump_capture_record, load_capture_records
 from cacherift.repair.engine import repair_records
@@ -66,6 +72,7 @@ def register_parser(
         default="table",
         help="Output format (default: table).",
     )
+    add_capability_alias_argument(parser)
     return parser
 
 
@@ -82,9 +89,13 @@ def _rules(requested: list[str] | None) -> tuple[str, ...]:
 
 
 def _document(
-    result: RepairResult, capture: Path, rules: tuple[str, ...], mode: str
+    result: RepairResult,
+    capture: Path,
+    rules: tuple[str, ...],
+    mode: str,
+    aliases: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    return {
+    doc: dict[str, Any] = {
         "cacherift_version": __version__,
         "mode": mode,
         "capture": str(capture),
@@ -92,6 +103,9 @@ def _document(
         "summary": result.summary,
         "audit": [entry.to_json() for entry in result.audit],
     }
+    if aliases:
+        doc["capability_aliases"] = aliases
+    return doc
 
 
 def _count(length: int | None) -> str:
@@ -102,7 +116,12 @@ def _sizes(edit: RepairEdit) -> str:
     return f"{_count(edit.before_len)} -> {_count(edit.after_len)}"
 
 
-def _render(result: RepairResult, capture: Path, mode: str) -> None:
+def _render(
+    result: RepairResult,
+    capture: Path,
+    mode: str,
+    aliases: dict[str, str] | None = None,
+) -> None:
     console = Console(file=sys.stdout, width=140, markup=False)
     console.print(f"CacheRift repair ({mode}): {capture}")
     if result.audit:
@@ -134,12 +153,17 @@ def _render(result: RepairResult, capture: Path, mode: str) -> None:
         f"{summary['blocked']} refused, "
         f"{summary['records'] - summary['repaired'] - summary['blocked']} untouched."
     )
+    if aliases:
+        pairs = ", ".join(f"{src} -> {dst}" for src, dst in aliases.items())
+        console.print(f"Capability aliases: {pairs}")
 
 
 def run_command(args: argparse.Namespace) -> int:
     capture: Path = args.capture_path
+    cap_reg = CapabilityRegistry.load_default()
     try:
         rules = _rules(args.rule)
+        aliases = resolve_capability_aliases(args.capability_alias, registry=cap_reg)
         if args.apply != (args.output is not None):
             raise _ConfigError("--apply and --output must be given together")
         targets = [path for path in (args.output, args.audit_out) if path is not None]
@@ -153,13 +177,18 @@ def run_command(args: argparse.Namespace) -> int:
             records = load_capture_records(capture)
         except (ValueError, KeyError, TypeError) as exc:
             raise _ConfigError(f"cannot read capture {capture}: {exc!r}") from exc
-    except ValueError as exc:  # _ConfigError and the capture loader
+        diagnoses = analyze_records(
+            records,
+            capability_registry=cap_reg,
+            capability_aliases=aliases,
+        )
+    except (ValueError, AliasConfigError) as exc:  # _ConfigError, aliases, or capture loader
         sys.stderr.write(f"{exc}\n")
         return EXIT_CONFIG
 
-    result = repair_records(records, analyze_records(records), rules=rules)
+    result = repair_records(records, diagnoses, rules=rules)
     mode = "apply" if args.apply else "dry-run"
-    document = _document(result, capture, rules, mode)
+    document = _document(result, capture, rules, mode, aliases)
     if args.audit_out is not None:
         args.audit_out.write_text(
             json.dumps(document, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
@@ -173,5 +202,5 @@ def run_command(args: argparse.Namespace) -> int:
     if args.format == "json":
         emit_json(document)
     else:
-        _render(result, capture, mode)
+        _render(result, capture, mode, aliases)
     return EXIT_OK

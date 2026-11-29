@@ -30,6 +30,11 @@ class _CapabilityRule:
     gateway_profile: str
     info: CapabilityInfo
 
+    def matches_model(self, model: str) -> bool:
+        if self.model_pattern.endswith("*"):
+            return model.startswith(self.model_pattern[:-1])
+        return model == self.model_pattern
+
     def match_score(
         self,
         dialect: str,
@@ -47,14 +52,10 @@ class _CapabilityRule:
         else:
             gw_score = 0
 
-        if self.model_pattern.endswith("*"):
-            prefix = self.model_pattern[:-1]
-            if not model.startswith(prefix):
-                return None
-            return (0, len(prefix), gw_score)
-
-        if model != self.model_pattern:
+        if not self.matches_model(model):
             return None
+        if self.model_pattern.endswith("*"):
+            return (0, len(self.model_pattern) - 1, gw_score)
         return (1, len(self.model_pattern), gw_score)
 
 
@@ -104,6 +105,13 @@ class CapabilityRegistry:
                 )
             )
         return cls(tuple(rules))
+
+    def has_registered_model(self, model: str) -> bool:
+        """Return True when at least one registered non-unknown rule matches ``model``."""
+        return any(
+            rule.info.support_level != "unknown" and rule.matches_model(model)
+            for rule in self._rules
+        )
 
     def lookup(
         self,

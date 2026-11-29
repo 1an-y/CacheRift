@@ -118,17 +118,25 @@ def _response_id(response_body: Any) -> str | None:
     if not isinstance(response_body, Mapping):
         return None
     candidate = response_body.get("id")
-    if isinstance(candidate, str):
+    if isinstance(candidate, str) and candidate:
         return candidate
     events = response_body.get("events")
     if isinstance(events, list):
+        fallback: str | None = None
         for event in events:
             if not isinstance(event, Mapping):
                 continue
             for nested_key in ("response", "message"):
                 nested = event.get(nested_key)
-                if isinstance(nested, Mapping) and isinstance(nested.get("id"), str):
-                    return str(nested["id"])
+                if isinstance(nested, Mapping):
+                    nested_id = nested.get("id")
+                    if isinstance(nested_id, str) and nested_id:
+                        return nested_id
+            if fallback is None:
+                top_id = event.get("id")
+                if isinstance(top_id, str) and top_id:
+                    fallback = top_id
+        return fallback
     return None
 
 
@@ -358,11 +366,18 @@ class ProxyApp:
                 # Finish the client's response before touching the capture: capturing is an
                 # observer and must never be why a delivered response gets truncated.
                 await send({"type": "http.response.body", "body": b"", "more_body": False})
+            settled = outcome == "completed" or (
+                outcome == "client_disconnected"
+                and accumulator is not None
+                and accumulator.terminal_seen
+                and not accumulator.error_seen
+            )
+            complete = settled and response.is_success and finished
             await record(
                 status=response.status_code,
                 response_body=response_body,
                 # Complete only when a whole, successful model response arrived.
-                complete=outcome == "completed" and response.is_success and finished,
+                complete=complete,
             )
         finally:
             disconnect.cancel()
@@ -377,7 +392,7 @@ class ProxyApp:
                 f"{record_id} recorded as incomplete\n"
             )
             return
-        if outcome == "client_disconnected":
+        if outcome == "client_disconnected" and not complete:
             sys.stderr.write(
                 f"cacherift proxy: client disconnected mid-response; upstream stream closed, "
                 f"{record_id} recorded as incomplete\n"

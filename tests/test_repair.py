@@ -673,3 +673,90 @@ def test_cli_apply_writes_a_repaired_capture_that_analyze_and_check_read(tmp_pat
     assert _errors(load_capture_records(capture)) == {"non_cacheable_top_level_instructions"}
     assert _errors(load_capture_records(repaired_path)) == set()
     assert main(["check", str(repaired_path)]) == 0
+
+
+def test_d4_deepseek_full_repairs_tools_but_never_touches_reasoning_content() -> None:
+    ds_id = EndpointIdentity("deepseek_chat", "deepseek", "deepseek-v4-flash", "/chat/completions")
+    t_search = {"type": "function", "function": SEARCH}
+    t_write = {
+        "type": "function",
+        "function": {"name": "write", "parameters": {"type": "object", "properties": {}}},
+    }
+    turn1 = {
+        "model": "deepseek-v4-flash",
+        "tools": [t_search, t_write],
+        "messages": [
+            {"role": "system", "content": SYSTEM},
+            {"role": "user", "content": "step 1"},
+            {"role": "assistant", "content": "a1", "reasoning_content": "original-thought"},
+            {"role": "user", "content": "step 2"},
+        ],
+    }
+    turn2 = {
+        "model": "deepseek-v4-flash",
+        "tools": [t_write, t_search],
+        "messages": [
+            {"role": "system", "content": SYSTEM},
+            {"role": "user", "content": "step 1"},
+            {"role": "assistant", "content": "a1", "reasoning_content": "altered-thought"},
+            {"role": "user", "content": "step 2"},
+            {"role": "assistant", "content": "a2"},
+            {"role": "user", "content": "step 3"},
+        ],
+    }
+    records = _session([turn1, turn2], identity=ds_id)
+
+    result = repair_records(records, analyze_records(records))
+
+    assert len(result.audit) == 1
+    entry = result.audit[0]
+    assert entry.record_id == "turn-2"
+    assert entry.support_level == "full"
+    assert entry.applied is True
+    assert [e.rule for e in entry.edits] == ["stabilize_tool_array_order"]
+    repaired_body = result.records[1].parsed_body
+    assert [t["function"]["name"] for t in repaired_body["tools"]] == ["search", "write"]
+    # Historical reasoning_content is untouched by repair (reported as MUTATED_EXISTING instead).
+    assert repaired_body["messages"][2]["reasoning_content"] == "altered-thought"
+    assert result.records[1].captured_body_bytes is None
+
+
+def test_d5_repair_does_not_rewrite_input_additional_tools() -> None:
+    tool_a = {"type": "function", "name": "exec_cmd", "parameters": {"type": "object"}}
+    tool_b = {"type": "function", "name": "read_doc", "parameters": {"type": "object"}}
+    turn1 = {
+        "model": "gpt-6.2-sol",
+        "input": [
+            {
+                "type": "additional_tools",
+                "id": "at_1",
+                "role": "developer",
+                "tools": [tool_a, tool_b],
+            },
+            {"type": "message", "role": "user", "content": "q1"},
+        ],
+    }
+    turn2 = {
+        "model": "gpt-6.2-sol",
+        "input": [
+            {
+                "type": "additional_tools",
+                "id": "at_1",
+                "role": "developer",
+                "tools": [tool_b, tool_a],
+            },
+            {"type": "message", "role": "user", "content": "q1"},
+            {"type": "message", "role": "assistant", "content": "a1"},
+            {"type": "message", "role": "user", "content": "q2"},
+        ],
+    }
+    records = _session([turn1, turn2], identity=GPT62)
+
+    result = repair_records(records, analyze_records(records))
+
+    assert result.summary["repaired"] == 0
+    assert result.audit == ()
+    assert [t["name"] for t in result.records[1].parsed_body["input"][0]["tools"]] == [
+        "read_doc",
+        "exec_cmd",
+    ]

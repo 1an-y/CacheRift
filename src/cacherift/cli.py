@@ -7,8 +7,8 @@ import importlib
 import importlib.util
 import json
 import sys
-from collections.abc import Sequence
-from dataclasses import fields, is_dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import fields, is_dataclass, replace
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
@@ -18,6 +18,12 @@ from rich.console import Console
 from rich.table import Table
 
 from cacherift import __version__
+from cacherift.capabilities.aliases import (
+    AliasConfigError,
+    add_capability_alias_argument,
+    resolve_capability_aliases,
+    validate_capability_aliases,
+)
 from cacherift.capabilities.registry import CapabilityRegistry, PricingRegistry
 from cacherift.core.diagnoser import diagnose_turn
 from cacherift.core.diff import compare_turns
@@ -110,11 +116,17 @@ class DiagnosisSession:
         pricing_registry: PricingRegistry | None = None,
         pricing_table_id: str | None = None,
         include_snippets: bool = False,
+        capability_aliases: Mapping[str, str] | None = None,
     ) -> None:
         self._cap_reg = capability_registry or CapabilityRegistry.load_default()
         self._price_reg = pricing_registry or PricingRegistry.load_default()
         self._pricing_table_id = pricing_table_id
         self._include_snippets = include_snippets
+        self._capability_aliases = (
+            validate_capability_aliases(capability_aliases, self._cap_reg)
+            if capability_aliases
+            else {}
+        )
         self._resolver = LineageResolver()
         self._units_by_id: dict[str, tuple[OrderedUnit, ...]] = {}
         self._cfg_by_id: dict[str, CacheConfigFingerprint] = {}
@@ -122,12 +134,28 @@ class DiagnosisSession:
 
     def feed(self, rec: CaptureRecord) -> TurnDiagnosis:
         """Diagnose one record against every record fed before it."""
-        cap = self._cap_reg.lookup(
-            rec.identity.dialect,
-            rec.identity.provider,
-            rec.identity.model,
-            rec.identity.gateway_profile,
-        )
+        alias_target = self._capability_aliases.get(rec.identity.model)
+        if alias_target is not None:
+            cap = self._cap_reg.lookup(
+                rec.identity.dialect,
+                rec.identity.provider,
+                alias_target,
+                rec.identity.gateway_profile,
+            )
+            if cap.support_level == "unknown":
+                raise AliasConfigError(
+                    f"capability alias target {alias_target!r} (for {rec.identity.model!r}) "
+                    f"matched no registered capability for "
+                    f"({rec.identity.dialect}, {rec.identity.provider})"
+                )
+            cap = replace(cap, resolved_model_alias=alias_target)
+        else:
+            cap = self._cap_reg.lookup(
+                rec.identity.dialect,
+                rec.identity.provider,
+                rec.identity.model,
+                rec.identity.gateway_profile,
+            )
         adapter = get_dialect_adapter(rec.identity.dialect)
         units, cfg = adapter.extract_ordered_units(rec, cap)
         prev_ref = adapter.extract_previous_response_ref(rec)
@@ -204,6 +232,7 @@ def analyze_records(
     pricing_registry: PricingRegistry | None = None,
     pricing_table_id: str | None = None,
     include_snippets: bool = False,
+    capability_aliases: Mapping[str, str] | None = None,
 ) -> list[TurnDiagnosis]:
     """Run the full offline CacheRift diagnostic pipeline across a sequence of records."""
     return DiagnosisSession(
@@ -211,6 +240,7 @@ def analyze_records(
         pricing_registry=pricing_registry,
         pricing_table_id=pricing_table_id,
         include_snippets=include_snippets,
+        capability_aliases=capability_aliases,
     ).diagnose_all(records)
 
 
@@ -265,9 +295,14 @@ def render_diagnosis_table(diagnoses: Sequence[TurnDiagnosis], console: Console)
             cause_lines.append(f"[unresolved] {item}")
         causes_txt = "\n".join(cause_lines) if cause_lines else "-"
 
+        model_label = (
+            f"{d.identity.model} -> {d.capability.resolved_model_alias}"
+            if d.capability.resolved_model_alias is not None
+            else d.identity.model
+        )
         table.add_row(
             d.record_id,
-            f"{d.identity.dialect}\n{d.identity.model} ({d.capability.support_level})",
+            f"{d.identity.dialect}\n{model_label} ({d.capability.support_level})",
             lineage_txt,
             usage_txt,
             changes_txt,
@@ -300,11 +335,19 @@ def _register_analyze(
         action="store_true",
         help="Include truncated prompt/unit snippets in output (disabled by default).",
     )
+    add_capability_alias_argument(analyze_p)
     return analyze_p
 
 
 def _run_analyze(args: argparse.Namespace) -> int:
     capture_path: Path = args.capture_path
+    cap_reg = CapabilityRegistry.load_default()
+    try:
+        aliases = resolve_capability_aliases(args.capability_alias, registry=cap_reg)
+    except AliasConfigError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return EXIT_CONFIG
+
     if not capture_path.is_file():
         sys.stderr.write(f"Capture file not found: {capture_path}\n")
         return EXIT_FAILURE
@@ -319,12 +362,18 @@ def _run_analyze(args: argparse.Namespace) -> int:
     except (ValueError, KeyError, TypeError) as exc:
         sys.stderr.write(f"cannot read capture {capture_path}: {exc!r}\n")
         return EXIT_FAILURE
-    diagnoses = analyze_records(
-        records,
-        pricing_registry=price_reg,
-        pricing_table_id=args.pricing_table,
-        include_snippets=bool(args.include_snippets),
-    )
+    try:
+        diagnoses = analyze_records(
+            records,
+            capability_registry=cap_reg,
+            pricing_registry=price_reg,
+            pricing_table_id=args.pricing_table,
+            include_snippets=bool(args.include_snippets),
+            capability_aliases=aliases,
+        )
+    except AliasConfigError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return EXIT_CONFIG
 
     if args.format == "json":
         emit_json(

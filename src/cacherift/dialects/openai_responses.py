@@ -43,21 +43,30 @@ def _extract_response_payload(record: CaptureRecord) -> Mapping[str, Any] | None
     return body
 
 
+def _tool_unit_name(tool: Any) -> Any:
+    if not isinstance(tool, Mapping):
+        return None
+    name = tool.get("name")
+    if isinstance(name, str) and name:
+        return name
+    fn = tool.get("function")
+    return fn.get("name") if isinstance(fn, Mapping) else None
+
+
 def _collect_responses_tools(
     body: Mapping[str, Any],
     wire_spans: Mapping[str, ByteSpan] | None,
     origin_map: Mapping[str, str],
+    seen_names: dict[str, int],
 ) -> list[OrderedUnit]:
     tools = body.get("tools")
     if not isinstance(tools, Sequence) or isinstance(tools, (str, bytes)):
         return []
     units: list[OrderedUnit] = []
-    seen_names: dict[str, int] = {}
     for idx, tool in enumerate(tools):
-        name = tool.get("name") if isinstance(tool, Mapping) else None
         units.append(
             make_ordered_unit(
-                unit_id=unique_tool_unit_id(name, idx, seen_names),
+                unit_id=unique_tool_unit_id(_tool_unit_name(tool), idx, seen_names),
                 json_path=f"$.tools[{idx}]",
                 display_role=DisplayRole.TOOLS,
                 projected_value=tool,
@@ -91,6 +100,7 @@ def _collect_responses_input(
     body: Mapping[str, Any],
     wire_spans: Mapping[str, ByteSpan] | None,
     origin_map: Mapping[str, str],
+    seen_names: dict[str, int],
 ) -> list[OrderedUnit]:
     if "input" not in body or body["input"] is None:
         return []
@@ -99,6 +109,49 @@ def _collect_responses_input(
         units: list[OrderedUnit] = []
         last_idx = len(inp) - 1
         for idx, item in enumerate(inp):
+            if isinstance(item, Mapping) and item.get("type") == "additional_tools":
+                extra_tools = item.get("tools")
+                if (
+                    isinstance(extra_tools, Sequence)
+                    and not isinstance(extra_tools, (str, bytes))
+                    and len(extra_tools) > 0
+                ):
+                    units.append(
+                        make_ordered_unit(
+                            unit_id=f"input[{idx}]:additional_tools_meta",
+                            json_path=f"$.input[{idx}]",
+                            display_role=DisplayRole.TOOLS,
+                            projected_value={k: v for k, v in item.items() if k != "tools"},
+                            wire_spans=wire_spans,
+                            origin_map=origin_map,
+                        )
+                    )
+                    for t_idx, tool in enumerate(extra_tools):
+                        units.append(
+                            make_ordered_unit(
+                                unit_id=unique_tool_unit_id(
+                                    _tool_unit_name(tool), t_idx, seen_names
+                                ),
+                                json_path=f"$.input[{idx}].tools[{t_idx}]",
+                                display_role=DisplayRole.TOOLS,
+                                projected_value=tool,
+                                wire_spans=wire_spans,
+                                origin_map=origin_map,
+                            )
+                        )
+                else:
+                    units.append(
+                        make_ordered_unit(
+                            unit_id=f"input[{idx}]:additional_tools",
+                            json_path=f"$.input[{idx}]",
+                            display_role=DisplayRole.TOOLS,
+                            projected_value=item,
+                            wire_spans=wire_spans,
+                            origin_map=origin_map,
+                        )
+                    )
+                continue
+
             role = item.get("role") or item.get("type") if isinstance(item, Mapping) else "item"
             display_role = (
                 DisplayRole.CURRENT_INPUT if idx == last_idx else DisplayRole.HISTORY_MESSAGE
@@ -138,16 +191,21 @@ class OpenAIResponsesAdapter:
         wire_spans = compute_wire_spans(record)
 
         section_order = capability.unit_order or ("tools", "instructions", "input")
-        collectors = {
-            "tools": _collect_responses_tools,
-            "instructions": _collect_responses_instructions,
-            "input": _collect_responses_input,
-        }
+        seen_names: dict[str, int] = {}
         units: list[OrderedUnit] = []
         for section in section_order:
-            collector = collectors.get(section)
-            if collector is not None:
-                units.extend(collector(body, wire_spans, record.origin_map))
+            if section == "tools":
+                units.extend(
+                    _collect_responses_tools(body, wire_spans, record.origin_map, seen_names)
+                )
+            elif section == "instructions":
+                units.extend(
+                    _collect_responses_instructions(body, wire_spans, record.origin_map)
+                )
+            elif section == "input":
+                units.extend(
+                    _collect_responses_input(body, wire_spans, record.origin_map, seen_names)
+                )
 
         text_cfg = body.get("text")
         fmt = text_cfg.get("format") if isinstance(text_cfg, Mapping) else None

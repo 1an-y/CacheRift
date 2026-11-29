@@ -1,8 +1,19 @@
-"""DeepSeek Chat dialect adapter (partial usage_only support)."""
+"""DeepSeek Chat dialect adapter (full support)."""
 
 from __future__ import annotations
 
-from cacherift.core.models import CaptureRecord, ProviderDiagnostics, UsageObservation
+from collections.abc import Mapping
+from dataclasses import replace
+
+from cacherift.core.freeze import freeze_json
+from cacherift.core.models import (
+    CacheConfigFingerprint,
+    CapabilityInfo,
+    CaptureRecord,
+    OrderedUnit,
+    ProviderDiagnostics,
+    UsageObservation,
+)
 from cacherift.dialects.base import (
     finalize_usage_buckets,
     find_usage,
@@ -16,6 +27,23 @@ from cacherift.dialects.openai_chat import OpenAIChatAdapter
 
 class DeepSeekChatAdapter(OpenAIChatAdapter):
     dialect_name = "deepseek_chat"
+
+    def extract_ordered_units(
+        self,
+        record: CaptureRecord,
+        capability: CapabilityInfo,
+    ) -> tuple[tuple[OrderedUnit, ...], CacheConfigFingerprint]:
+        units, cfg = super().extract_ordered_units(record, capability)
+        body = record.parsed_body
+        if isinstance(body, Mapping) and "thinking" in body and body["thinking"] is not None:
+            cfg = replace(
+                cfg,
+                cache_params=(
+                    *cfg.cache_params,
+                    ("$.thinking", "thinking", freeze_json(body["thinking"])),
+                ),
+            )
+        return units, cfg
 
     def extract_usage(self, record: CaptureRecord) -> UsageObservation:
         if not record.response_complete:

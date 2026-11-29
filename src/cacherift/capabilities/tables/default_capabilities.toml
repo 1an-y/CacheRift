@@ -133,14 +133,17 @@ support_level = "usage_only"
 source_version = "openai-docs-2026-11"
 unit_order = ["tools", "messages"]
 
+# https://api-docs.deepseek.com/guides/kv_cache, checked 2026-11-29 (corroborated by live SSE capture):
+# 64-token disk KV cache unit; no fixed TTL cutoff published so ttl_seconds_hint stays omitted.
 [[capabilities]]
 dialect = "deepseek_chat"
 provider = "deepseek"
 model_pattern = "deepseek-*"
 gateway_profile = "*"
+min_cache_tokens = 64
 ttl_semantics = "automatic_disk_kv_cache"
-prefix_order_note = "usage_only: deepseek prompt_cache_hit/miss_tokens"
-support_level = "usage_only"
+prefix_order_note = "tools -> messages (64-token automatic disk KV cache; replay assistant history intact)"
+support_level = "full"
 source_version = "deepseek-docs-2026-11"
 unit_order = ["tools", "messages"]
 

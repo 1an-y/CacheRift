@@ -10,6 +10,12 @@ from rich.console import Console
 from rich.table import Table
 
 from cacherift import __version__
+from cacherift.capabilities.aliases import (
+    AliasConfigError,
+    add_capability_alias_argument,
+    resolve_capability_aliases,
+)
+from cacherift.capabilities.registry import CapabilityRegistry
 from cacherift.check.evaluator import CheckReport, Finding, evaluate_diagnoses
 from cacherift.check.policy import load_policy
 from cacherift.cli import EXIT_CONFIG, analyze_records, emit_json
@@ -46,6 +52,7 @@ def register_parser(
         default="table",
         help="Output format (default: table). `github` prints workflow commands only.",
     )
+    add_capability_alias_argument(parser)
     return parser
 
 
@@ -66,7 +73,11 @@ def _github_command(finding: Finding, capture: str) -> str:
     )
 
 
-def _render_table(report: CheckReport, capture: str) -> None:
+def _render_table(
+    report: CheckReport,
+    capture: str,
+    aliases: dict[str, str] | None = None,
+) -> None:
     console = Console(file=sys.stdout, width=140, markup=False)
     table = Table(title=f"CacheRift Check: {capture}")
     table.add_column("Line", justify="right")
@@ -90,37 +101,50 @@ def _render_table(report: CheckReport, capture: str) -> None:
         f"{summary['errors']} error(s), {summary['warnings']} warning(s), "
         f"{summary['ignored']} ignored"
     )
+    if aliases:
+        pairs = ", ".join(f"{src} -> {dst}" for src, dst in aliases.items())
+        console.print(f"Capability aliases: {pairs}")
 
 
 def run_command(args: argparse.Namespace) -> int:
     capture: Path = args.capture_path
+    cap_reg = CapabilityRegistry.load_default()
     try:
         policy = load_policy(args.config)
+        aliases = resolve_capability_aliases(
+            args.capability_alias, registry=cap_reg, config_path=args.config
+        )
         if not capture.is_file():
             raise _ConfigError(f"capture file not found: {capture}")
         try:
             records = load_capture_records(capture)
         except (ValueError, KeyError, TypeError) as exc:
             raise _ConfigError(f"cannot read capture {capture}: {exc!r}") from exc
-    except ValueError as exc:  # policy problems, a missing or malformed capture
+        diagnoses = analyze_records(
+            records,
+            capability_registry=cap_reg,
+            capability_aliases=aliases,
+        )
+    except (ValueError, AliasConfigError) as exc:  # policy/alias problems or malformed capture
         sys.stderr.write(f"{exc}\n")
         return EXIT_CONFIG
 
-    report = evaluate_diagnoses(analyze_records(records), policy)
+    report = evaluate_diagnoses(diagnoses, policy)
     if args.format == "json":
-        emit_json(
-            {
-                "cacherift_version": __version__,
-                "capture": str(capture),
-                "summary": report.summary,
-                "exit_code": report.exit_code,
-                "findings": [finding.to_json() for finding in report.findings],
-            }
-        )
+        payload: dict[str, object] = {
+            "cacherift_version": __version__,
+            "capture": str(capture),
+            "summary": report.summary,
+            "exit_code": report.exit_code,
+            "findings": [finding.to_json() for finding in report.findings],
+        }
+        if aliases:
+            payload["capability_aliases"] = aliases
+        emit_json(payload)
     elif args.format == "github":
         for finding in report.findings:
             if finding.severity != "ignore":
                 sys.stdout.write(_github_command(finding, str(capture)) + "\n")
     else:
-        _render_table(report, str(capture))
+        _render_table(report, str(capture), aliases)
     return report.exit_code

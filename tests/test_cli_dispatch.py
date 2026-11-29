@@ -177,3 +177,134 @@ def test_unparseable_usage_is_invalid_and_does_not_poison_later_turns() -> None:
     assert diags[1].usage.notes[0].startswith("usage_not_parseable")
     assert diags[2].lineage.parent_record_id == "t2"  # the session stayed consistent
     assert diags[2].usage.state is UsageState.COMPLETE
+
+
+def test_d6_analyze_capability_alias_cli_config_and_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+
+    capture = tmp_path / "codex.jsonl"
+    rec = {
+        "record_id": "gw-cli-1",
+        "timestamp": 100.0,
+        "identity": {
+            "dialect": "openai_responses",
+            "provider": "openai",
+            "model": "codex/gpt-6.2-sol",
+            "endpoint_path": "/v1/responses",
+        },
+        "request_headers": {},
+        "parsed_body": {
+            "model": "codex/gpt-6.2-sol",
+            "instructions": "Keep concise.",
+            "input": [{"role": "user", "content": "hi"}],
+        },
+        "response_body": {
+            "id": "resp_1",
+            "usage": {
+                "input_tokens": 1200,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens": 15,
+            },
+        },
+        "response_complete": True,
+    }
+    capture.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    # CLI flag JSON + pricing table isolation
+    rc = main(
+        [
+            "analyze",
+            str(capture),
+            "--capability-alias",
+            "codex/gpt-6.2-sol=gpt-6.2-sol",
+            "--format",
+            "json",
+            "--pricing-table",
+            "default-2026-11",
+        ]
+    )
+    assert rc == 0
+    report = json.loads(capsys.readouterr().out)
+    turn = report["turns"][0]
+    assert turn["identity"]["model"] == "codex/gpt-6.2-sol"
+    assert turn["capability"]["support_level"] == "full"
+    assert turn["capability"]["resolved_model_alias"] == "gpt-6.2-sol"
+    assert turn["cost_estimate"] is None
+
+    # Table output displays SRC -> DST
+    assert (
+        main(
+            [
+                "analyze",
+                str(capture),
+                "--capability-alias",
+                "codex/gpt-6.2-sol=gpt-6.2-sol",
+            ]
+        )
+        == 0
+    )
+    table_out = capsys.readouterr().out
+    assert "codex/gpt-6.2-sol -> gpt-6.2-sol" in table_out
+
+    # pyproject.toml [tool.cacherift.models.capability_aliases] auto-loads,
+    # then cacherift.toml [models.capability_aliases] takes precedence, and CLI overrides both.
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.cacherift.models.capability_aliases]\n"codex/gpt-6.2-sol" = "gpt-6.1-sol"\n',
+        encoding="utf-8",
+    )
+    assert main(["analyze", str(capture), "--format", "json"]) == 0
+    py_turn = json.loads(capsys.readouterr().out)["turns"][0]
+    assert py_turn["capability"]["resolved_model_alias"] == "gpt-6.1-sol"
+
+    (tmp_path / "cacherift.toml").write_text(
+        '[models.capability_aliases]\n"codex/gpt-6.2-sol" = "gpt-6.2-sol"\n',
+        encoding="utf-8",
+    )
+    assert main(["analyze", str(capture), "--format", "json"]) == 0
+    cfg_turn = json.loads(capsys.readouterr().out)["turns"][0]
+    assert cfg_turn["capability"]["resolved_model_alias"] == "gpt-6.2-sol"
+
+    assert (
+        main(
+            [
+                "analyze",
+                str(capture),
+                "--capability-alias",
+                "codex/gpt-6.2-sol=gpt-6.1-sol",
+                "--format",
+                "json",
+            ]
+        )
+        == 0
+    )
+    cli_turn = json.loads(capsys.readouterr().out)["turns"][0]
+    assert cli_turn["capability"]["resolved_model_alias"] == "gpt-6.1-sol"
+    (tmp_path / "cacherift.toml").unlink()
+    (tmp_path / "pyproject.toml").unlink()
+
+    # Exit code 2 + single-line stderr on invalid alias specs or unregistered DST
+    bad_invocations = [
+        ["analyze", str(capture), "--capability-alias", "badformat"],
+        ["analyze", str(capture), "--capability-alias", "=gpt-6.2-sol"],
+        ["analyze", str(capture), "--capability-alias", "codex/x="],
+        ["analyze", str(capture), "--capability-alias", "codex/x=no-such-model"],
+        [
+            "analyze",
+            str(capture),
+            "--capability-alias",
+            "a=b",
+            "--capability-alias",
+            "b=gpt-6.2-sol",
+        ],
+        ["analyze", str(capture), "--capability-alias", "codex/gpt-6.2-sol=claude-sonnet-4-6"],
+    ]
+    for argv in bad_invocations:
+        capsys.readouterr()
+        assert main(argv) == 2, argv
+        err = capsys.readouterr().err
+        assert err.count("\n") == 1, (argv, err)

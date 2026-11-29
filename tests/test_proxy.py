@@ -1164,3 +1164,286 @@ def test_proxy_without_optional_dependencies_prints_one_line_hint_and_returns_2(
     assert err.count("\n") == 1 and "cacherift[proxy]" in err
 
 
+# --------------------------------------------------------------------------------------
+# v0.3 D1–D2: post-terminal client disconnect & SSE top-level event.id extraction
+# --------------------------------------------------------------------------------------
+
+
+def _drive_path(
+    app: ProxyApp,
+    path: str,
+    receive: Callable[[], Awaitable[dict[str, Any]]],
+    send: Callable[[dict[str, Any]], Awaitable[None]],
+) -> None:
+    async def scenario() -> None:
+        scope: dict[str, Any] = {
+            "type": "http",
+            "method": "POST",
+            "path": path,
+            "query_string": b"",
+            "headers": [(b"host", b"proxy.local"), (b"content-type", b"application/json")],
+        }
+        await app(cast(Any, scope), cast(Any, receive), cast(Any, send))
+
+    asyncio.run(scenario())
+
+
+def test_d1_post_terminal_frame_client_disconnect_stays_complete(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    async def deepseek_slow_eof(request: httpx.Request) -> httpx.Response:
+        usage = {
+            "prompt_tokens": 9569,
+            "completion_tokens": 65,
+            "total_tokens": 9634,
+            "prompt_cache_hit_tokens": 8832,
+            "prompt_cache_miss_tokens": 737,
+        }
+        c1 = {**deepseek_chunk("he", None), "id": "chatcmpl-d1-1"}
+        c2 = {**chat_final(usage), "id": "chatcmpl-d1-1"}
+        chunks = [
+            f"data: {json.dumps(c1)}\n\n".encode(),
+            f"data: {json.dumps(c2)}\n\n".encode(),
+            b"data: [DONE]\n\n",
+        ]
+
+        async def gen() -> AsyncGenerator[bytes]:
+            for part in chunks:
+                yield part
+            await asyncio.sleep(5)  # upstream TCP FIN lags behind [DONE]
+
+        return httpx.Response(200, headers=_SSE_HEADERS, content=gen())
+
+    done_forwarded: asyncio.Event | None = None
+
+    async def send(message: dict[str, Any]) -> None:
+        nonlocal done_forwarded
+        if done_forwarded is not None and b"[DONE]" in message.get("body", b""):
+            done_forwarded.set()
+
+    body = json.dumps(
+        {
+            "model": "deepseek-v4-flash",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+    ).encode()
+    uploads: Iterator[dict[str, Any]] = iter(
+        [{"type": "http.request", "body": body, "more_body": False}]
+    )
+
+    async def receive() -> dict[str, Any]:
+        nonlocal done_forwarded
+        if done_forwarded is None:
+            done_forwarded = asyncio.Event()
+        try:
+            return next(uploads)
+        except StopIteration:
+            await done_forwarded.wait()
+            return {"type": "http.disconnect"}
+
+    harness = _Harness(tmp_path, _Upstream(deepseek_slow_eof), upstream_url="https://api.deepseek.com")
+    _drive_path(harness.app, "/chat/completions", receive, send)
+    harness.recorder.close()
+
+    err = capsys.readouterr().err
+    assert "recorded as incomplete" not in err
+    (record,) = load_capture_records(harness.path)
+    assert record.response_complete is True
+    assert record.response_id == "chatcmpl-d1-1"
+    (diagnosis,) = analyze_records([record])
+    assert diagnosis.usage.state is UsageState.COMPLETE
+    assert diagnosis.usage.buckets is not None
+    assert diagnosis.usage.buckets.cache_read == 8832
+    assert diagnosis.usage.buckets.uncached_input == 737
+
+
+def test_d1_responses_post_terminal_client_disconnect_stays_complete(tmp_path: Path) -> None:
+    async def responses_slow_eof(request: httpx.Request) -> httpx.Response:
+        frames = _frames(*_openai_stream())
+
+        async def gen() -> AsyncGenerator[bytes]:
+            yield frames
+            await asyncio.sleep(5)
+
+        return httpx.Response(200, headers=_SSE_HEADERS, content=gen())
+
+    terminal_forwarded: asyncio.Event | None = None
+
+    async def send(message: dict[str, Any]) -> None:
+        nonlocal terminal_forwarded
+        if (
+            terminal_forwarded is not None
+            and b"response.completed" in message.get("body", b"")
+        ):
+            terminal_forwarded.set()
+
+    uploads: Iterator[dict[str, Any]] = iter(
+        [{"type": "http.request", "body": _BODY, "more_body": False}]
+    )
+
+    async def receive() -> dict[str, Any]:
+        nonlocal terminal_forwarded
+        if terminal_forwarded is None:
+            terminal_forwarded = asyncio.Event()
+        try:
+            return next(uploads)
+        except StopIteration:
+            await terminal_forwarded.wait()
+            return {"type": "http.disconnect"}
+
+    harness = _Harness(tmp_path, _Upstream(responses_slow_eof))
+    _drive_path(harness.app, "/v1/responses", receive, send)
+    harness.recorder.close()
+
+    (record,) = load_capture_records(harness.path)
+    assert record.response_complete is True
+    assert record.response_id == "resp_1"
+
+
+def test_d1_pre_terminal_and_gemini_eof_disconnect_remain_incomplete(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    async def pre_terminal(request: httpx.Request) -> httpx.Response:
+        c1 = {**deepseek_chunk("partial", None), "id": "chatcmpl-cut"}
+
+        async def gen() -> AsyncGenerator[bytes]:
+            yield f"data: {json.dumps(c1)}\n\n".encode()
+            await asyncio.sleep(5)
+
+        return httpx.Response(200, headers=_SSE_HEADERS, content=gen())
+
+    started: asyncio.Event | None = None
+
+    async def send(message: dict[str, Any]) -> None:
+        if started is not None and message.get("body"):
+            started.set()
+
+    def make_receive(req_body: bytes) -> Callable[[], Awaitable[dict[str, Any]]]:
+        uploads = iter([{"type": "http.request", "body": req_body, "more_body": False}])
+
+        async def receive() -> dict[str, Any]:
+            nonlocal started
+            if started is None:
+                started = asyncio.Event()
+            try:
+                return next(uploads)
+            except StopIteration:
+                await started.wait()
+                return {"type": "http.disconnect"}
+
+        return receive
+
+    ds_dir = tmp_path / "ds"
+    ds_dir.mkdir()
+    ds_harness = _Harness(ds_dir, _Upstream(pre_terminal), upstream_url="https://api.deepseek.com")
+    ds_body = (
+        b'{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"hi"}],"stream":true}'
+    )
+    _drive_path(ds_harness.app, "/chat/completions", make_receive(ds_body), send)
+    ds_harness.recorder.close()
+    assert "recorded as incomplete" in capsys.readouterr().err
+    (ds_record,) = load_capture_records(ds_harness.path)
+    assert ds_record.response_complete is False
+    assert analyze_records([ds_record])[0].usage.state is UsageState.MISSING
+
+    async def gemini_slow_eof(request: httpx.Request) -> httpx.Response:
+        chunk = gemini_frame("hi", gemini_meta(1))
+
+        async def gen() -> AsyncGenerator[bytes]:
+            yield f"data: {json.dumps(chunk)}\n\n".encode()
+            await asyncio.sleep(5)
+
+        return httpx.Response(200, headers=_SSE_HEADERS, content=gen())
+
+    started = None
+    gem_dir = tmp_path / "gem"
+    gem_dir.mkdir()
+    gem_harness = _Harness(
+        gem_dir,
+        _Upstream(gemini_slow_eof),
+        upstream_url="https://generativelanguage.googleapis.com",
+    )
+    _drive_path(
+        gem_harness.app,
+        "/v1beta/models/gemini-2.5-pro:streamGenerateContent",
+        make_receive(b'{"contents":[]}'),
+        send,
+    )
+    gem_harness.recorder.close()
+    (gem_record,) = load_capture_records(gem_harness.path)
+    assert gem_record.response_complete is False
+    assert analyze_records([gem_record])[0].usage.state is UsageState.MISSING
+
+    # Offline honesty: historical capture with response_complete=False stays MISSING.
+    captured_dsh = (
+        Path(__file__).resolve().parent
+        / "fixtures"
+        / "captured"
+        / "deepseek_chat_dsh_sse_multiturn.jsonl"
+    )
+    offline = load_capture_records(captured_dsh)
+    assert offline[2].response_complete is False
+    assert analyze_records(offline)[2].usage.state is UsageState.MISSING
+
+
+def test_d2_sse_response_id_fallback_and_precedence(tmp_path: Path) -> None:
+    ds_dir = tmp_path / "ds"
+    ds_dir.mkdir()
+    ds_harness = _Harness(
+        ds_dir,
+        _Upstream(
+            lambda req: _sse_ok(
+                [
+                    {**deepseek_chunk("hi", None), "id": "chatcmpl-top-1"},
+                    {**chat_final(DEEPSEEK_FINAL_USAGE), "id": "chatcmpl-top-1"},
+                ],
+                b"data: [DONE]\n\n",
+            )
+        ),
+        upstream_url="https://api.deepseek.com",
+    )
+    ds_harness.post("/chat/completions", content=b'{"model":"deepseek-v4-flash","messages":[]}')
+    (ds_rec,) = ds_harness.records()
+    assert ds_rec.response_id == "chatcmpl-top-1"
+
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    empty_harness = _Harness(
+        empty_dir,
+        _Upstream(
+            lambda req: _sse_ok(
+                [{"id": "", "choices": []}, {"choices": [], "usage": CHAT_FINAL_USAGE}],
+                b"data: [DONE]\n\n",
+            )
+        ),
+    )
+    empty_harness.post("/v1/chat/completions", content=b'{"model":"gpt-4o","messages":[]}')
+    (empty_rec,) = empty_harness.records()
+    assert empty_rec.response_id is None
+
+    # Nested response.id / message.id takes precedence over any top-level chunk id.
+    oai_dir = tmp_path / "oai"
+    oai_dir.mkdir()
+    oai_harness = _Harness(
+        oai_dir,
+        _Upstream(
+            lambda req: _sse_ok(
+                [
+                    {"id": "top-chunk-id", "type": "response.created"},
+                    *_openai_stream()[1:],
+                ]
+            )
+        ),
+    )
+    oai_harness.post("/v1/responses", content=_BODY)
+    (oai_rec,) = oai_harness.records()
+    assert oai_rec.response_id == "resp_1"
+
+
+async def _sse_ok(events: list[dict[str, Any]], sentinel: bytes | None = None) -> httpx.Response:
+    frames = data_frames(*events) + (sentinel or b"")
+    return httpx.Response(200, headers=_SSE_HEADERS, content=_chunks(frames))
+
+

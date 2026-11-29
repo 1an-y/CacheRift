@@ -610,3 +610,133 @@ def test_cli_reads_shipped_captures_as_they_are(capsys: pytest.CaptureFixture[st
     assert main(["check", str(anthropic), "--format", "json"]) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["summary"] == {"errors": 0, "warnings": 2, "ignored": 0}
+
+
+def test_d6_check_and_repair_capability_aliases(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    ident = EndpointIdentity("openai_responses", "openai", "codex/gpt-6.2-sol", "/v1/responses")
+    turn = {
+        "model": "codex/gpt-6.2-sol",
+        "instructions": "Be concise.",
+        "input": [{"role": "user", "content": "hi"}],
+    }
+    capture = _dump(tmp_path, [_record("t1", turn, parent=None, identity=ident)])
+
+    # Default: unknown model does not emit GPT-6.2 non_cacheable_top_level_instructions.
+    assert main(["check", str(capture), "--format", "json"]) == 0
+    capsys.readouterr()
+
+    # With --capability-alias: check catches GPT-6.2 instructions (exit 1) & records alias.
+    rc = main(
+        [
+            "check",
+            str(capture),
+            "--capability-alias",
+            "codex/gpt-6.2-sol=gpt-6.2-sol",
+            "--format",
+            "json",
+        ]
+    )
+    assert rc == 1
+    check_doc = json.loads(capsys.readouterr().out)
+    assert check_doc["capability_aliases"] == {"codex/gpt-6.2-sol": "gpt-6.2-sol"}
+    assert [f["rule"] for f in check_doc["findings"] if f["severity"] == "error"] == [
+        "non_cacheable_top_level_instructions"
+    ]
+
+    # Config file via --config also supplies [models.capability_aliases].
+    cfg = tmp_path / "gate.toml"
+    cfg.write_text(
+        '[check]\nerror = ["non_cacheable_top_level_instructions"]\n'
+        '[models.capability_aliases]\n"codex/gpt-6.2-sol" = "gpt-6.2-sol"\n',
+        encoding="utf-8",
+    )
+    assert main(["check", str(capture), "--config", str(cfg), "--format", "json"]) == 1
+    capsys.readouterr()
+
+    # Unregistered DST exits 2.
+    assert (
+        main(
+            [
+                "check",
+                str(capture),
+                "--capability-alias",
+                "codex/gpt-6.2-sol=no-such-model",
+            ]
+        )
+        == 2
+    )
+    capsys.readouterr()
+
+    # Repair: without alias, unknown capability leaves turn-1 instructions untouched (0 repaired);
+    # with --capability-alias, GPT-6.2 instructions migration applies cleanly.
+    assert main(["repair", str(capture), "--format", "json"]) == 0
+    rep_no_alias = json.loads(capsys.readouterr().out)
+    assert rep_no_alias["summary"] == {"records": 1, "repaired": 0, "blocked": 0}
+
+    # On a 2-turn capture with tool key jitter, repair refuses unknown capability without alias,
+    # and repairs both defects once --capability-alias maps to gpt-6.2-sol.
+    t_a = {
+        "model": "codex/gpt-6.2-sol",
+        "tools": [_tool()],
+        "instructions": "Be concise.",
+        "input": [{"role": "user", "content": "q1"}],
+    }
+    t_b = {
+        "model": "codex/gpt-6.2-sol",
+        "tools": [_tool(jitter=True)],
+        "instructions": "Be concise.",
+        "input": [
+            {"role": "user", "content": "q1"},
+            {"role": "assistant", "content": "a1"},
+            {"role": "user", "content": "q2"},
+        ],
+    }
+    jitter_cap = _dump(
+        tmp_path,
+        [
+            _record("t1", t_a, parent=None, identity=ident),
+            _record("t2", t_b, parent="t1", identity=ident),
+        ],
+        name="jitter.jsonl",
+    )
+    assert main(["repair", str(jitter_cap), "--format", "json"]) == 0
+    jitter_no_alias = json.loads(capsys.readouterr().out)
+    assert jitter_no_alias["audit"][0]["blocked_reason"] == "unsupported_capability"
+
+    assert (
+        main(
+            [
+                "repair",
+                str(capture),
+                "--capability-alias",
+                "codex/gpt-6.2-sol=gpt-6.2-sol",
+                "--format",
+                "json",
+            ]
+        )
+        == 0
+    )
+    rep_aliased = json.loads(capsys.readouterr().out)
+    assert rep_aliased["capability_aliases"] == {"codex/gpt-6.2-sol": "gpt-6.2-sol"}
+    assert rep_aliased["audit"][0]["applied"] is True
+    assert {e["rule"] for e in rep_aliased["audit"][0]["edits"]} == {
+        "migrate_gpt62_top_level_instructions"
+    }
+
+    assert (
+        main(
+            [
+                "repair",
+                str(capture),
+                "--capability-alias",
+                "codex/gpt-6.2-sol=no-such-model",
+            ]
+        )
+        == 2
+    )
+    capsys.readouterr()

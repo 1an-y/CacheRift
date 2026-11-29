@@ -95,6 +95,7 @@ class CapabilityInfo:
     support_level: Literal["full", "usage_only", "unknown"]
     source_version: str | None = None
     unit_order: tuple[str, ...] = ()
+    resolved_model_alias: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

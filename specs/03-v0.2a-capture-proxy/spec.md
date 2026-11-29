@@ -22,7 +22,7 @@
 5. **SSE 增量解析（X3）**：响应 `content-type` 为 `text/event-stream` 时，边转发原始字节块边增量解析事件帧（支持 LF / CRLF / CR 行结束符，多行 `data:` 以 `\n` 拼接，注释行忽略），结果写入 `response_body.events`，与 v0.1 方言适配器既有的 `events` 契约一致。
    - 终止帧：OpenAI Responses 的 `response.completed` / `response.incomplete` / `response.failed`，Anthropic 的 `message_stop`，Chat Completions 的 `data: [DONE]`。Gemini 风格的流没有终止帧：对 `gemini_generate_content`，上游流正常结束即视为到达终点。
    - 错误帧：`type` 为 `error` 的事件，以及带顶层 `error` 对象的帧（Chat Completions 的报错形态）。
-   - `response_complete` 仅当「上游流正常结束」且「到达终点」且「未见错误帧」时为真。
+   - `response_complete` 仅当「上游成功返回且到达终止状态」且「未见错误帧」时为真：v0.3 起，若 SSE 已收到明确协议终止帧（如 `[DONE]`、`response.completed`、`message_stop`）且未见错误帧，随后客户端先于上游 EOF 断开仍记为 `response_complete=True`（不含无终止帧哨兵的 `gemini_generate_content`）；参见 `specs/07-v0.3-dogfood-hardening/spec.md` 第 1 条。Chat / DeepSeek SSE chunk 顶层 `event.id` 亦作 `response_id` 回退提取。
    - 流中途中断或缺少终止帧：`response_complete=False`，方言适配器报 `UsageState.MISSING`，不补零（对齐 C6）。
    - 中断发生在响应已开始之后时，代理中止与客户端的连接（客户端读到截断的流），而不是补一个正常的结尾去冒充完整响应。
    - 适用范围：从事件里提取用量由方言适配器完成。`openai_responses` 与 `anthropic_messages` 的适配器自 v0.1 起读取 `events`；三个 `usage_only` 方言（Chat Completions、DeepSeek、Gemini）的流式用量在 `specs/06-v0.2.1-streaming-usage/spec.md` 补齐：只取末帧最终快照，`response_complete=False` 即 `MISSING`，任何状态都不带正文。Chat Completions 只在客户端开启 `stream_options.include_usage` 时才带用量帧，否则用量如实记为 `MISSING`，不补零。只有 `text/event-stream` 响应会被解析成事件：Gemini 的 `streamGenerateContent` 不带 `alt=sse` 时返回的是 JSON 数组，按普通响应体处理，记为不完整。
